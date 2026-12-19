@@ -377,7 +377,7 @@ function hasActiveConnections(magnetLink) {
 export async function streamTorrentController(req, res) {
   const { requestId } = req;
   const ip = req.ip || req.connection?.remoteAddress || "unknown";
-  const magnetLink = decodeURIComponent(req.params.magnet || "");
+  const magnetLink = req.params.magnet;
 
   if (!magnetLink) return res.status(400).json({ error: "Magnet link is required" });
 
@@ -508,7 +508,7 @@ export async function streamTorrentController(req, res) {
  */
 export async function torrentInfoController(req, res) {
   const { requestId } = req;
-  const magnetLink = decodeURIComponent(req.params.magnet || "");
+  const magnetLink = req.params.magnet;
   if (!magnetLink) return res.status(400).json({ error: "Magnet link is required" });
   const ip = req.ip || req.connection?.remoteAddress || "unknown";
 

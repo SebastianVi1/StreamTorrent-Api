@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { startServer } from "./helpers.js";
+import { startSeeder, startServer } from "./helpers.js";
 
 test("files on the server can't be read", async (t) => {
   const server = await startServer(t);
   const res = await fetch(`${server.api}/stream/${"..%2F".repeat(20)}etc%2Fhosts`);
   assert.equal(res.status, 404);
+});
+
+test("a title with a percent sign can be streamed", async (t) => {
+  const { magnet } = await startSeeder(t);
+  const server = await startServer(t);
+  const res = await server.stream(`${magnet}&dn=${encodeURIComponent("100% Wolf")}`);
+  assert.equal(res.status, 206);
 });
