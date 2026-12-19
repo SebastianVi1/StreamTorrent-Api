@@ -444,8 +444,6 @@ export async function streamTorrentController(req, res) {
 
   prodLog("info", "Streaming torrent file", { requestId, fileName: file.name, size: fileSize, torrentName: torrent.name });
 
-  activeConnections.set(connectionId, { magnetLink, torrentName: torrent.name, startTime: Date.now(), fileName: file.name });
-
   // ── Size check ────────────────────────────────────────────────────────────
   if (fileSize > CONFIG.MAX_STREAM_FILE_SIZE) {
     prodLog("warn", "Torrent skipped due to size", { requestId, torrentName: torrent.name, fileSize });
@@ -461,6 +459,8 @@ export async function streamTorrentController(req, res) {
 
   const { start, end } = rangeDetails;
   const chunkSize = end - start + 1;
+
+  activeConnections.set(connectionId, { magnetLink, torrentName: torrent.name, startTime: Date.now(), fileName: file.name });
 
   res.writeHead(206, buildStreamHeaders({ start, end, totalSize: fileSize, chunkSize, contentType }));
 

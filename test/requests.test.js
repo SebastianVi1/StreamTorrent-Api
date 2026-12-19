@@ -39,3 +39,11 @@ test("the first byte can be requested on its own", async (t) => {
   assert.equal(res.headers["content-length"], "1");
   assert.deepEqual(body, content.subarray(0, 1));
 });
+
+test("a rejected request doesn't count as a connection", async (t) => {
+  const { magnet } = await startSeeder(t);
+  const server = await startServer(t);
+  const res = await server.stream(magnet, "bytes=999999999-");
+  assert.equal(res.status, 416);
+  assert.equal((await server.status()).totalConnections, 0);
+});
