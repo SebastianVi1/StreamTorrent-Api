@@ -24,6 +24,7 @@
  *  ┌─────────────────────────────────────────────────────────────────────────┐
  *  │  activeTorrents        —  key: infoHash, value: WebTorrent torrent     │
  *  │  loadingTorrents       —  key: infoHash, value: promise of a torrent   │
+ *  │  removingTorrents      —  key: infoHash, value: promise of the removal │
  *  │  activeConnections     —  key: connectionId, value: stream metadata    │
  *  │  torrentLastAccess     —  key: infoHash, value: timestamp (ms)         │
  *  └─────────────────────────────────────────────────────────────────────────┘
@@ -103,6 +104,9 @@ const activeTorrents = new Map();
 
 /** Promises of the torrents that aren't ready yet, keyed by info hash */
 const loadingTorrents = new Map();
+
+/** Promises of the removals in progress, keyed by info hash */
+const removingTorrents = new Map();
 
 /** Active streaming connections keyed by connectionId */
 const activeConnections = new Map();
@@ -215,6 +219,22 @@ setInterval(() => {
 // ─── Torrent Lifecycle ─────────────────────────────────────────────────────────
 
 /**
+ * Take a torrent out of WebTorrent and delete its files. This takes a moment, and
+ * loadTorrent() waits for it so the files of a new download aren't deleted.
+ */
+function destroyTorrent(infoHash, torrent) {
+  if (torrent.destroyed) return; // WebTorrent does this itself when a torrent fails
+  const removal = new Promise((resolve) => {
+    torrent.destroy({ destroyStore: true }, (err) => {
+      if (err) prodLog("warn", "Error removing torrent", { infoHash, error: err.message });
+      removingTorrents.delete(infoHash);
+      resolve();
+    });
+  });
+  removingTorrents.set(infoHash, removal);
+}
+
+/**
  * Remove a torrent from the client, delete its downloaded files from disk,
  * and clean up all associated state (connections, last-access record).
  */
@@ -223,9 +243,7 @@ function removeTorrent(infoHash) {
   if (!torrent) return;
   prodLog("info", "Removing inactive torrent", { torrent: torrent.name || "unnamed", infoHash });
 
-  client.remove(torrent, { destroyStore: true }, (err) => {
-    if (err) devLog("[torrent] error removing:", err.message);
-  });
+  destroyTorrent(infoHash, torrent);
 
   // Manually delete the on-disk torrent directory
   if (torrent.path) {
@@ -289,11 +307,11 @@ function readInfoHash(magnetLink) {
  */
 function resolveTorrent(infoHash, magnetLink) {
   const active = activeTorrents.get(infoHash);
-  if (active) return Promise.resolve(active);
+  if (active && !active.destroyed) return Promise.resolve(active);
 
   let loading = loadingTorrents.get(infoHash);
   if (!loading) {
-    loading = loadTorrent(magnetLink)
+    loading = loadTorrent(infoHash, magnetLink)
       .then((torrent) => {
         activeTorrents.set(infoHash, torrent);
         return torrent;
@@ -304,8 +322,12 @@ function resolveTorrent(infoHash, magnetLink) {
   return loading;
 }
 
-/** Add a magnet link to WebTorrent and wait for it to be ready (or timeout). */
-async function loadTorrent(magnetLink) {
+/**
+ * Add a magnet link to WebTorrent and wait for it to be ready. If that fails or
+ * takes too long the torrent is removed, so that it can be tried again.
+ */
+async function loadTorrent(infoHash, magnetLink) {
+  await removingTorrents.get(infoHash);
   const torrent = client.add(magnetLink, { path: downloadsPath });
   let timeoutId;
   try {
@@ -318,6 +340,9 @@ async function loadTorrent(magnetLink) {
       );
     });
     return torrent;
+  } catch (err) {
+    destroyTorrent(infoHash, torrent);
+    throw err;
   } finally {
     clearTimeout(timeoutId);
   }
