@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import http from "node:http";
+import { buffer } from "node:stream/consumers";
 import { test } from "node:test";
 import { startSeeder, startServer } from "./helpers.js";
 
@@ -23,4 +26,16 @@ test("a suffix range returns the end of the file", async (t) => {
   assert.equal(res.status, 206);
   assert.equal(res.headers.get("content-range"), `bytes ${size - 500}-${size - 1}/${size}`);
   assert.deepEqual(Buffer.from(await res.arrayBuffer()), content.subarray(-500));
+});
+
+test("the first byte can be requested on its own", async (t) => {
+  const { magnet, content } = await startSeeder(t);
+  const server = await startServer(t);
+
+  // fetch() ignores surplus bytes; this client reports them as an error
+  const options = { headers: { Range: "bytes=0-0" }, agent: false };
+  const [res] = await once(http.get(server.torrentUrl(magnet), options), "response");
+  const body = await buffer(res);
+  assert.equal(res.headers["content-length"], "1");
+  assert.deepEqual(body, content.subarray(0, 1));
 });

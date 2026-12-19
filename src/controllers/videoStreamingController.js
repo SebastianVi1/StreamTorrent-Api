@@ -62,7 +62,7 @@
 
 import fs from "fs";
 import path from "path";
-import { pipeline } from "stream";
+import { pipeline, Readable } from "stream";
 import WebTorrent from "webtorrent";
 
 // ─── Logging ───────────────────────────────────────────────────────────────────
@@ -312,7 +312,7 @@ function resolveTorrent(magnetLink) {
  */
 function getByteRange(rangeHeader, fileSize, maxChunkSize) {
   const safeChunk = Math.min(maxChunkSize, fileSize);
-  if (fileSize === 0) return { start: 0, end: 0 };
+  if (fileSize === 0) return null;
   if (!rangeHeader) return { start: 0, end: safeChunk - 1 };
 
   const matches = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
@@ -359,6 +359,17 @@ function buildStreamHeaders({ start, end, totalSize, chunkSize, contentType }) {
     "Pragma": "no-cache",
     "Expires": "0",
   };
+}
+
+/**
+ * The first byte of a file. WebTorrent takes `end: 0` to mean "no end" and would
+ * send the whole file, so ask for two bytes and keep one.
+ */
+async function* firstByte(file) {
+  for await (const chunk of file.createReadStream({ start: 0, end: 1 })) {
+    yield chunk.subarray(0, 1);
+    return;
+  }
 }
 
 // ─── Connection Tracking ───────────────────────────────────────────────────────
@@ -454,7 +465,9 @@ export async function streamTorrentController(req, res) {
   res.writeHead(206, buildStreamHeaders({ start, end, totalSize: fileSize, chunkSize, contentType }));
 
   // ── Stream via WebTorrent (not fs) ────────────────────────────────────────
-  const stream = file.createReadStream({ start, end, highWaterMark: CONFIG.CHUNK_SIZE });
+  const stream = end === 0
+    ? Readable.from(firstByte(file))
+    : file.createReadStream({ start, end, highWaterMark: CONFIG.CHUNK_SIZE });
   let isClientDisconnected = false;
   let connectionClosed = false;
 
