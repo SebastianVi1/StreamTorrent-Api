@@ -5,23 +5,16 @@
  *
  * HOW IT WORKS
  *
- * The API streams video from two sources:
- *
- *  1. LOCAL FILES  — `GET /api/stream/:filename`
- *     Files are served from `src/public/videos/`. Simple byte-range reads
- *     with backpressure via Node.js `pipeline()`.
- *
- *  2. TORRENTS     — `GET /api/torrent/:magnet`
- *     Magnet links are added to a shared WebTorrent client. The largest file
- *     in the torrent is selected and streamed chunk-by-chunk. The client
- *     holds the torrent in memory and feeds pieces to the response stream.
+ * `GET /api/torrent/:magnet` adds the magnet link to a shared WebTorrent client.
+ * The largest file in the torrent is selected and streamed chunk-by-chunk. The
+ * client holds the torrent in memory and feeds pieces to the response stream.
  *
  * BYTE-RANGE STREAMING
  *
- * Both endpoints require a `Range` header from the client (e.g. `Range: bytes=0-4194303`).
+ * Clients should send a `Range` header (e.g. `Range: bytes=0-4194303`).
  * The server responds with HTTP 206 Partial Content and sends `CHUNK_SIZE` bytes
  * (default 4 MB) per request. The client must re-request subsequent chunks.
- * Without a `Range` header the server returns HTTP 416.
+ * Without a `Range` header the server sends the first chunk.
  *
  * This design prevents loading entire files into memory — even multi-GB torrents
  * are streamed piece-by-piece from the WebTorrent engine to the HTTP response.
@@ -70,7 +63,6 @@
 import fs from "fs";
 import path from "path";
 import { pipeline } from "stream";
-import { getVideoFileInfo } from "../services/videoStreamingService.js";
 import WebTorrent from "webtorrent";
 
 // ─── Logging ───────────────────────────────────────────────────────────────────
@@ -372,59 +364,6 @@ function hasActiveConnections(magnetLink) {
 }
 
 // ─── Controllers ───────────────────────────────────────────────────────────────
-
-/**
- * GET /api/stream/:filename
- *
- * Stream a local video file from src/public/videos/ with byte-range support.
- * Requires Range header (HTTP 416 if missing).
- * Large files are rejected before allocation (HTTP 413).
- */
-export async function streamVideoController(req, res) {
-  const { requestId } = req;
-  try {
-    const fileName = req.params.filename;
-    prodLog("info", "Local video requested", { requestId, fileName });
-
-    const { videoPath, stat, contentType } = getVideoFileInfo(fileName);
-    const videoSize = stat.size;
-
-    if (videoSize > CONFIG.MAX_STREAM_FILE_SIZE) {
-      prodLog("warn", "Local video rejected due to size", { requestId, fileName, videoSize });
-      return res.status(413).json({ error: "Requested file exceeds streaming size limit" });
-    }
-
-    const rangeDetails = getByteRange(req.headers.range, videoSize, CONFIG.CHUNK_SIZE);
-    if (!rangeDetails) {
-      prodLog("warn", "Invalid range for local video", { requestId, fileName, range: req.headers.range });
-      return respondWithUnsatisfiedRange(res, videoSize);
-    }
-
-    const { start, end } = rangeDetails;
-    const contentLength = end - start + 1;
-
-    res.writeHead(206, buildStreamHeaders({ start, end, totalSize: videoSize, chunkSize: contentLength, contentType }));
-
-    // Use highWaterMark = CHUNK_SIZE to control read buffer depth
-    const videoStream = fs.createReadStream(videoPath, { start, end, highWaterMark: CONFIG.CHUNK_SIZE });
-
-    let isClientDisconnected = false;
-    req.on("close", () => {
-      isClientDisconnected = true;
-      if (!videoStream.destroyed) videoStream.destroy();
-    });
-
-    pipeline(videoStream, res, (err) => {
-      if (err && !isClientDisconnected) {
-        prodLog("error", "Video stream pipeline error", { requestId, fileName, error: err.message });
-        if (!res.headersSent) res.status(500).json({ error: "Streaming error occurred" });
-      }
-    });
-  } catch (err) {
-    prodLog("error", "Video streaming error", { requestId, error: err.message });
-    res.status(404).json({ error: err.message });
-  }
-}
 
 /**
  * GET /api/torrent/:magnet

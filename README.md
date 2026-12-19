@@ -48,19 +48,6 @@ GET /api/torrent/magnet:?xt=urn:btih:...
 
 > ℹ️ The client **must** send a `Range` header (e.g. `Range: bytes=0-4194303`). The API responds with partial content chunks (default 4 MB) to keep memory usage low.
 
-### Stream Local Video File
-```
-GET /api/stream/:filename
-```
-Streams a video file from the local videos directory.
-
-**Example:**
-```
-GET /api/stream/movie.mp4
-```
-
-> ℹ️ This endpoint also enforces byte-range streaming. Requests without a valid `Range` header are rejected with HTTP 416 so make sure the player asks for chunks explicitly.
-
 ### Health Check
 ```
 GET /api/ping
