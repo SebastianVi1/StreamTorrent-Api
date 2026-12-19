@@ -245,19 +245,6 @@ function removeTorrent(infoHash) {
 
   destroyTorrent(infoHash, torrent);
 
-  // Manually delete the on-disk torrent directory
-  if (torrent.path) {
-    try {
-      const torrentPath = path.join(downloadsPath, torrent.name);
-      if (fs.existsSync(torrentPath)) {
-        fs.rmSync(torrentPath, { recursive: true, force: true });
-        prodLog("info", "Removed torrent directory", { path: torrentPath });
-      }
-    } catch (e) {
-      devLog("[torrent] error removing files:", e.message);
-    }
-  }
-
   activeTorrents.delete(infoHash);
   torrentLastAccess.delete(infoHash);
 
@@ -268,14 +255,17 @@ function removeTorrent(infoHash) {
 }
 
 /**
- * Delete files/directories in downloads/ that are not tracked by activeTorrents.
+ * Delete files/directories in downloads/ that no torrent in the client uses.
  * Called every cleanup cycle to prevent disk bloat.
  */
 function cleanupOrphanedFiles() {
   try {
     if (!fs.existsSync(downloadsPath)) return;
+    // The name of a torrent can be anything; the paths of its files are safe
     const activeNames = new Set();
-    activeTorrents.forEach((t) => { if (t.name) activeNames.add(t.name); });
+    client.torrents.forEach((torrent) => {
+      torrent.files.forEach((file) => activeNames.add(file.path.split(path.sep)[0]));
+    });
     fs.readdirSync(downloadsPath).forEach((file) => {
       if (!activeNames.has(file)) {
         const filePath = path.join(downloadsPath, file);
