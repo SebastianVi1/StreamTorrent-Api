@@ -30,9 +30,8 @@
  *  └─────────────────────────────────────────────────────────────────────────┘
  *
  *  - Periodic cleanup runs every `CLEANUP_INTERVAL_MS` (default 2 min).
- *  - Torrents inactive for `TORRENT_TIMEOUT_MS` (default 10 min) are removed.
- *  - After a client disconnects, `FILE_CLEANUP_DELAY_MS` (30s) passes before
- *    the torrent is evicted — allowing reuse if the client reconnects quickly.
+ *  - Torrents inactive for `TORRENT_TIMEOUT_MS` (default 10 min) are removed. A
+ *    paused player makes no requests, so this is also how long a pause can last.
  *  - Orphaned files in `downloads/` (torrents no longer tracked) are also purged.
  *
  * RATE LIMITING
@@ -120,7 +119,6 @@ const CONFIG = {
   MAX_TORRENTS:             parseInt(process.env.MAX_TORRENTS || "20", 10),
   TORRENT_TIMEOUT:          parseInt(process.env.TORRENT_TIMEOUT_MS || "600000", 10),
   CLEANUP_INTERVAL:         parseInt(process.env.CLEANUP_INTERVAL_MS || "120000", 10),
-  FILE_CLEANUP_DELAY:       parseInt(process.env.FILE_CLEANUP_DELAY_MS || "30000", 10),
   CHUNK_SIZE:               parseInt(process.env.STREAM_CHUNK_SIZE_BYTES || "4194304", 10),
   MAX_STREAM_FILE_SIZE:     parseInt(process.env.STREAM_MAX_FILE_SIZE_BYTES || "5368709120", 10),
   TORRENT_START_TIMEOUT_MS: parseInt(process.env.TORRENT_START_TIMEOUT_MS || "30000", 10),
@@ -143,7 +141,6 @@ function validateConfig() {
     ["STREAM_MAX_FILE_SIZE_BYTES",CONFIG.MAX_STREAM_FILE_SIZE,     1024,   null],
     ["TORRENT_TIMEOUT_MS",        CONFIG.TORRENT_TIMEOUT,          1,      null],
     ["CLEANUP_INTERVAL_MS",       CONFIG.CLEANUP_INTERVAL,        1,      null],
-    ["FILE_CLEANUP_DELAY_MS",     CONFIG.FILE_CLEANUP_DELAY,       0,      null],
   ];
   for (const [name, val, min, _] of checks) {
     if (isNaN(val) || val < min) {
@@ -199,7 +196,7 @@ function attachRequestId(req, res, next) {
 
 /**
  * Runs every CLEANUP_INTERVAL_MS:
- *  1. Evicts torrents idle for > TORRENT_TIMEOUT_MS
+ *  1. Evicts torrents nobody has streamed for > TORRENT_TIMEOUT_MS
  *  2. Removes orphaned files/directories in downloads/
  */
 setInterval(() => {
@@ -209,7 +206,7 @@ setInterval(() => {
   });
   const now = Date.now();
   torrentLastAccess.forEach((lastAccess, infoHash) => {
-    if (now - lastAccess > CONFIG.TORRENT_TIMEOUT) {
+    if (now - lastAccess > CONFIG.TORRENT_TIMEOUT && !hasActiveConnections(infoHash)) {
       removeTorrent(infoHash);
     }
   });
@@ -236,7 +233,7 @@ function destroyTorrent(infoHash, torrent) {
 
 /**
  * Remove a torrent from the client, delete its downloaded files from disk,
- * and clean up all associated state (connections, last-access record).
+ * and forget when it was last used.
  */
 function removeTorrent(infoHash) {
   const torrent = activeTorrents.get(infoHash);
@@ -247,11 +244,6 @@ function removeTorrent(infoHash) {
 
   activeTorrents.delete(infoHash);
   torrentLastAccess.delete(infoHash);
-
-  // Drop connections associated with this torrent
-  activeConnections.forEach((connInfo, connId) => {
-    if (connInfo.infoHash === infoHash) activeConnections.delete(connId);
-  });
 }
 
 /**
@@ -427,7 +419,7 @@ function hasActiveConnections(infoHash) {
  * Stream the largest file from a magnet torrent. Handles:
  *  - Rate limiting (429), capacity overload (503), torrent timeouts (500)
  *  - Byte-range streaming via WebTorrent's createReadStream()
- *  - Client disconnect → destroy stream → schedule idle cleanup
+ *  - Client disconnect → destroy stream; the torrent stays until it has been idle
  *  - Last-access tracking so idle torrents are evicted correctly
  */
 export async function streamTorrentController(req, res) {
@@ -509,41 +501,21 @@ export async function streamTorrentController(req, res) {
   let isClientDisconnected = false;
   let connectionClosed = false;
 
-  const finalizeConnection = (reason) => {
+  const finalizeConnection = () => {
     if (connectionClosed) return;
     connectionClosed = true;
     activeConnections.delete(connectionId);
-    // Only update last-access if the stream completed normally; on disconnect
-    // we don't want to extend the torrent's lifetime unnecessarily.
-    if (reason !== "client-disconnect") torrentLastAccess.set(infoHash, Date.now());
+    torrentLastAccess.set(infoHash, Date.now()); // the idle time starts now
   };
 
   const destroyStream = () => { if (stream && !stream.destroyed) stream.destroy(); };
-
-  /**
-   * After the client disconnects, wait FILE_CLEANUP_DELAY_MS and remove the
-   * torrent if no new connections have started. This balances memory use
-   * against the common case of a client seeking to a new position (which
-   * would create a new connection and re-use the same torrent).
-   */
-  const scheduleCleanupIfIdle = () => {
-    if (hasActiveConnections(infoHash)) return;
-    devLog("[torrent] no active connections, scheduling cleanup for", torrent.name);
-    setTimeout(() => {
-      if (!hasActiveConnections(infoHash)) {
-        devLog("[torrent] removing unused torrent:", torrent.name);
-        removeTorrent(infoHash);
-      }
-    }, CONFIG.FILE_CLEANUP_DELAY);
-  };
 
   req.on("close", () => {
     if (connectionClosed) return;
     isClientDisconnected = true;
     prodLog("info", "Client disconnected", { requestId, magnetLink, torrentName: torrent.name });
     destroyStream();
-    finalizeConnection("client-disconnect");
-    scheduleCleanupIfIdle();
+    finalizeConnection();
   });
 
   pipeline(stream, res, (err) => {
@@ -551,8 +523,7 @@ export async function streamTorrentController(req, res) {
       prodLog("error", "Torrent stream pipeline error", { requestId, torrentName: torrent.name, error: err.message });
       if (!res.headersSent) res.status(500).json({ error: "Streaming error occurred" });
     }
-    finalizeConnection(isClientDisconnected ? "client-disconnect" : err ? "error" : "completed");
-    scheduleCleanupIfIdle();
+    finalizeConnection();
   });
 }
 

@@ -67,9 +67,8 @@ docker run -p 3000:3000 streaming-api
 
 The API automatically manages resources with these settings:
 - Maximum 20 active torrents
-- Torrents timeout after 10 minutes of inactivity
+- Torrents and their files are removed after 10 minutes of inactivity, which is also how long a player can stay paused
 - Automatic cleanup every 2 minutes
-- Files are cleaned up 30 seconds after streaming ends
 - Streams are served in chunks of 4 MB (configurable)
 - Individual files above 5 GB are rejected to protect low-resource hosts
 
@@ -79,6 +78,7 @@ The API automatically manages resources with these settings:
 | --- | --- | --- |
 | `STREAM_CHUNK_SIZE_BYTES` | `4194304` (4 MB) | Maximum chunk size returned per request. Reduce if clients have limited bandwidth or RAM. |
 | `STREAM_MAX_FILE_SIZE_BYTES` | `5368709120` (5 GB) | Rejects files above this size before allocating resources. |
+| `TORRENT_TIMEOUT_MS` | `600000` (10 min) | How long a torrent is kept after its last request. |
 | `STREAM_ENABLE_PROD_LOGS` | `false` | Structured JSON logs are emitted whenever `NODE_ENV=production` or this flag is set to `true`. |
 
 ## Requirements
