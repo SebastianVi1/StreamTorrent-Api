@@ -22,9 +22,10 @@
  * RESOURCE MANAGEMENT
  *
  *  ┌─────────────────────────────────────────────────────────────────────────┐
- *  │  activeTorrents Map  —  key: magnetLink, value: WebTorrent torrent   │
- *  │  activeConnections    —  key: connectionId, value: stream metadata   │
- *  │  torrentLastAccess     —  key: magnetLink, value: timestamp (ms)       │
+ *  │  activeTorrents        —  key: infoHash, value: WebTorrent torrent     │
+ *  │  loadingTorrents       —  key: infoHash, value: promise of a torrent   │
+ *  │  activeConnections     —  key: connectionId, value: stream metadata    │
+ *  │  torrentLastAccess     —  key: infoHash, value: timestamp (ms)         │
  *  └─────────────────────────────────────────────────────────────────────────┘
  *
  *  - Periodic cleanup runs every `CLEANUP_INTERVAL_MS` (default 2 min).
@@ -63,6 +64,7 @@
 import fs from "fs";
 import path from "path";
 import { pipeline, Readable } from "stream";
+import parseTorrent from "parse-torrent";
 import WebTorrent from "webtorrent";
 
 // ─── Logging ───────────────────────────────────────────────────────────────────
@@ -96,13 +98,16 @@ client.on("torrent", (torrent) => {
 
 // ─── In-Memory State ───────────────────────────────────────────────────────────
 
-/** Active torrents keyed by magnet URI */
+/** Torrents that are ready to stream, keyed by info hash */
 const activeTorrents = new Map();
+
+/** Promises of the torrents that aren't ready yet, keyed by info hash */
+const loadingTorrents = new Map();
 
 /** Active streaming connections keyed by connectionId */
 const activeConnections = new Map();
 
-/** Last access timestamp (ms) per magnet URI, used for idle eviction */
+/** Last access timestamp (ms) per info hash, used for idle eviction */
 const torrentLastAccess = new Map();
 
 // ─── Configuration (env vars with defaults) ────────────────────────────────────
@@ -199,9 +204,9 @@ setInterval(() => {
     activeConnections: activeConnections.size,
   });
   const now = Date.now();
-  torrentLastAccess.forEach((lastAccess, magnetLink) => {
+  torrentLastAccess.forEach((lastAccess, infoHash) => {
     if (now - lastAccess > CONFIG.TORRENT_TIMEOUT) {
-      removeTorrent(magnetLink);
+      removeTorrent(infoHash);
     }
   });
   cleanupOrphanedFiles();
@@ -213,10 +218,10 @@ setInterval(() => {
  * Remove a torrent from the client, delete its downloaded files from disk,
  * and clean up all associated state (connections, last-access record).
  */
-function removeTorrent(magnetLink) {
-  const torrent = activeTorrents.get(magnetLink);
+function removeTorrent(infoHash) {
+  const torrent = activeTorrents.get(infoHash);
   if (!torrent) return;
-  prodLog("info", "Removing inactive torrent", { torrent: torrent.name || "unnamed", magnetLink });
+  prodLog("info", "Removing inactive torrent", { torrent: torrent.name || "unnamed", infoHash });
 
   client.remove(torrent, { destroyStore: true }, (err) => {
     if (err) devLog("[torrent] error removing:", err.message);
@@ -235,12 +240,12 @@ function removeTorrent(magnetLink) {
     }
   }
 
-  activeTorrents.delete(magnetLink);
-  torrentLastAccess.delete(magnetLink);
+  activeTorrents.delete(infoHash);
+  torrentLastAccess.delete(infoHash);
 
   // Drop connections associated with this torrent
   activeConnections.forEach((connInfo, connId) => {
-    if (connInfo.magnetLink === magnetLink) activeConnections.delete(connId);
+    if (connInfo.infoHash === infoHash) activeConnections.delete(connId);
   });
 }
 
@@ -269,36 +274,53 @@ function cleanupOrphanedFiles() {
   }
 }
 
+/** The info hash of a magnet link, or null if the link isn't valid. */
+function readInfoHash(magnetLink) {
+  try {
+    return parseTorrent(magnetLink).infoHash ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Add a magnet link to WebTorrent and wait for it to be ready (or timeout).
- * Returns the torrent object. Reuses an already-active torrent if available.
+ * Returns the torrent once it's ready. WebTorrent refuses to add a torrent twice,
+ * so requests that arrive while it loads all wait for the same one.
  */
-function resolveTorrent(magnetLink) {
-  return new Promise((resolve, reject) => {
-    const existing = activeTorrents.get(magnetLink);
-    if (existing && existing.ready) return resolve(existing);
+function resolveTorrent(infoHash, magnetLink) {
+  const active = activeTorrents.get(infoHash);
+  if (active) return Promise.resolve(active);
 
-    let settled = false;
-    let timeoutId;
+  let loading = loadingTorrents.get(infoHash);
+  if (!loading) {
+    loading = loadTorrent(magnetLink)
+      .then((torrent) => {
+        activeTorrents.set(infoHash, torrent);
+        return torrent;
+      })
+      .finally(() => loadingTorrents.delete(infoHash));
+    loadingTorrents.set(infoHash, loading);
+  }
+  return loading;
+}
 
-    const settle = (fn, val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutId);
-      fn(val);
-    };
-
-    const torrent = client.add(magnetLink, { path: downloadsPath });
-
-    torrent.on("error", (err) => settle(reject, err));
-    torrent.on("ready", () => settle(resolve, torrent));
-
-    // Guard against torrent stuck in connecting state
-    timeoutId = setTimeout(() => {
-      if (activeTorrents.has(magnetLink)) removeTorrent(magnetLink);
-      settle(reject, new Error("Torrent download timeout"));
-    }, CONFIG.TORRENT_START_TIMEOUT_MS);
-  });
+/** Add a magnet link to WebTorrent and wait for it to be ready (or timeout). */
+async function loadTorrent(magnetLink) {
+  const torrent = client.add(magnetLink, { path: downloadsPath });
+  let timeoutId;
+  try {
+    await new Promise((resolve, reject) => {
+      torrent.on("ready", resolve);
+      torrent.on("error", reject);
+      timeoutId = setTimeout(
+        () => reject(new Error("Torrent download timeout")),
+        CONFIG.TORRENT_START_TIMEOUT_MS
+      );
+    });
+    return torrent;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 // ─── Byte-Range Parsing ────────────────────────────────────────────────────────
@@ -374,10 +396,10 @@ async function* firstByte(file) {
 
 // ─── Connection Tracking ───────────────────────────────────────────────────────
 
-/** Returns true if any active connection is associated with the given magnetLink */
-function hasActiveConnections(magnetLink) {
+/** Returns true if any active connection is streaming the given torrent */
+function hasActiveConnections(infoHash) {
   for (const info of activeConnections.values()) {
-    if (info.magnetLink === magnetLink) return true;
+    if (info.infoHash === infoHash) return true;
   }
   return false;
 }
@@ -397,8 +419,9 @@ export async function streamTorrentController(req, res) {
   const { requestId } = req;
   const ip = req.ip || req.connection?.remoteAddress || "unknown";
   const magnetLink = req.params.magnet;
+  const infoHash = readInfoHash(magnetLink);
 
-  if (!magnetLink) return res.status(400).json({ error: "Magnet link is required" });
+  if (!infoHash) return res.status(400).json({ error: "A valid magnet link is required" });
 
   // ── Rate limiting ──────────────────────────────────────────────────────────
   const rateLimitResult = rateLimit(ip, CONFIG.RATE_LIMIT_MAX_REQUESTS, CONFIG.RATE_LIMIT_WINDOW_MS);
@@ -409,7 +432,8 @@ export async function streamTorrentController(req, res) {
   }
 
   // ── Capacity check — fail fast with 503 instead of silent eviction ────────
-  if (activeTorrents.size >= CONFIG.MAX_TORRENTS && !activeTorrents.has(magnetLink)) {
+  const isKnown = activeTorrents.has(infoHash) || loadingTorrents.has(infoHash);
+  if (!isKnown && activeTorrents.size + loadingTorrents.size >= CONFIG.MAX_TORRENTS) {
     const retryAfter = Math.ceil(CONFIG.CLEANUP_INTERVAL / 1000);
     prodLog("warn", "Max torrent limit reached", { requestId, activeTorrents: activeTorrents.size, maxTorrents: CONFIG.MAX_TORRENTS });
     res.set("Retry-After", retryAfter);
@@ -427,14 +451,13 @@ export async function streamTorrentController(req, res) {
   // ── Add/reuse torrent ─────────────────────────────────────────────────────
   let torrent;
   try {
-    torrent = await resolveTorrent(magnetLink);
+    torrent = await resolveTorrent(infoHash, magnetLink);
   } catch (error) {
     prodLog("error", "Failed to add torrent", { requestId, error: error.message, magnetLink });
     return res.status(500).json({ error: "Failed to add torrent" });
   }
 
-  activeTorrents.set(magnetLink, torrent);
-  torrentLastAccess.set(magnetLink, Date.now());
+  torrentLastAccess.set(infoHash, Date.now());
 
   // Select the largest file in the torrent (assumed to be the main video)
   const file = torrent.files.reduce((largest, f) => (f.length > largest.length ? f : largest));
@@ -460,7 +483,7 @@ export async function streamTorrentController(req, res) {
   const { start, end } = rangeDetails;
   const chunkSize = end - start + 1;
 
-  activeConnections.set(connectionId, { magnetLink, torrentName: torrent.name, startTime: Date.now(), fileName: file.name });
+  activeConnections.set(connectionId, { infoHash, torrentName: torrent.name, startTime: Date.now(), fileName: file.name });
 
   res.writeHead(206, buildStreamHeaders({ start, end, totalSize: fileSize, chunkSize, contentType }));
 
@@ -477,7 +500,7 @@ export async function streamTorrentController(req, res) {
     activeConnections.delete(connectionId);
     // Only update last-access if the stream completed normally; on disconnect
     // we don't want to extend the torrent's lifetime unnecessarily.
-    if (reason !== "client-disconnect") torrentLastAccess.set(magnetLink, Date.now());
+    if (reason !== "client-disconnect") torrentLastAccess.set(infoHash, Date.now());
   };
 
   const destroyStream = () => { if (stream && !stream.destroyed) stream.destroy(); };
@@ -489,12 +512,12 @@ export async function streamTorrentController(req, res) {
    * would create a new connection and re-use the same torrent).
    */
   const scheduleCleanupIfIdle = () => {
-    if (hasActiveConnections(magnetLink)) return;
+    if (hasActiveConnections(infoHash)) return;
     devLog("[torrent] no active connections, scheduling cleanup for", torrent.name);
     setTimeout(() => {
-      if (!hasActiveConnections(magnetLink)) {
+      if (!hasActiveConnections(infoHash)) {
         devLog("[torrent] removing unused torrent:", torrent.name);
-        removeTorrent(magnetLink);
+        removeTorrent(infoHash);
       }
     }, CONFIG.FILE_CLEANUP_DELAY);
   };
@@ -530,7 +553,8 @@ export async function streamTorrentController(req, res) {
 export async function torrentInfoController(req, res) {
   const { requestId } = req;
   const magnetLink = req.params.magnet;
-  if (!magnetLink) return res.status(400).json({ error: "Magnet link is required" });
+  const infoHash = readInfoHash(magnetLink);
+  if (!infoHash) return res.status(400).json({ error: "A valid magnet link is required" });
   const ip = req.ip || req.connection?.remoteAddress || "unknown";
 
   const rateLimitResult = rateLimit(ip, CONFIG.RATE_LIMIT_MAX_REQUESTS, CONFIG.RATE_LIMIT_WINDOW_MS);
@@ -543,14 +567,13 @@ export async function torrentInfoController(req, res) {
 
   let torrent;
   try {
-    torrent = await resolveTorrent(magnetLink);
+    torrent = await resolveTorrent(infoHash, magnetLink);
   } catch (error) {
     prodLog("error", "Failed to get torrent info", { requestId, error: error.message, magnetLink });
     return res.status(500).json({ error: "Failed to get torrent info" });
   }
 
-  activeTorrents.set(magnetLink, torrent);
-  torrentLastAccess.set(magnetLink, Date.now());
+  torrentLastAccess.set(infoHash, Date.now());
 
   const file = torrent.files.reduce((largest, f) => (f.length > largest.length ? f : largest));
   const extension = path.extname(file.name).toLowerCase();
@@ -572,7 +595,7 @@ export async function torrentInfoController(req, res) {
     downloaded: torrent.downloaded,
     ratio: torrent.ratio,
     timeRemaining: torrent.timeRemaining,
-    activeConnections: Array.from(activeConnections.values()).filter((c) => c.magnetLink === magnetLink).length,
+    activeConnections: Array.from(activeConnections.values()).filter((c) => c.infoHash === infoHash).length,
   });
 }
 
@@ -594,7 +617,7 @@ function getContentType(fileName) {
 /** Called by server.js on SIGTERM/SIGINT — tears down all active torrents */
 export function cleanupTorrents() {
   prodLog("info", "Cleaning up all torrents");
-  activeTorrents.forEach((_, magnetLink) => removeTorrent(magnetLink));
+  activeTorrents.forEach((_, infoHash) => removeTorrent(infoHash));
   try {
     if (fs.existsSync(downloadsPath)) {
       fs.readdirSync(downloadsPath).forEach((file) => {
@@ -616,8 +639,8 @@ export function getStatus(req, res) {
       chunkSize: CONFIG.CHUNK_SIZE,
       maxFileSize: CONFIG.MAX_STREAM_FILE_SIZE,
     },
-    activeTorrents: Array.from(activeTorrents.entries()).map(([magnetLink, torrent]) => ({
-      infoHash: torrent.infoHash,
+    activeTorrents: Array.from(activeTorrents.entries()).map(([infoHash, torrent]) => ({
+      infoHash,
       name: torrent.name,
       progress: Math.round(torrent.progress * 100),
       downloadSpeed: torrent.downloadSpeed,
@@ -626,7 +649,7 @@ export function getStatus(req, res) {
       downloaded: torrent.downloaded,
       ratio: torrent.ratio,
       timeRemaining: torrent.timeRemaining,
-      lastAccess: torrentLastAccess.get(magnetLink),
+      lastAccess: torrentLastAccess.get(infoHash),
     })),
     activeConnections: Array.from(activeConnections.values()).map((c) => ({
       torrentName: c.torrentName,

@@ -47,3 +47,8 @@ test("a rejected request doesn't count as a connection", async (t) => {
   assert.equal(res.status, 416);
   assert.equal((await server.status()).totalConnections, 0);
 });
+
+test("an invalid magnet link is a bad request", async (t) => {
+  const server = await startServer(t);
+  assert.equal((await server.stream("not a magnet link")).status, 400);
+});
