@@ -316,9 +316,17 @@ function getByteRange(rangeHeader, fileSize, maxChunkSize) {
   if (!rangeHeader) return { start: 0, end: safeChunk - 1 };
 
   const matches = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
-  if (!matches) return null;
+  if (!matches || (!matches[1] && !matches[2])) return null;
 
-  let start = matches[1] ? parseInt(matches[1], 10) : 0;
+  // "bytes=-500" asks for the last 500 bytes
+  if (!matches[1]) {
+    const length = Math.min(parseInt(matches[2], 10), fileSize);
+    if (length === 0) return null;
+    const start = fileSize - length;
+    return { start, end: Math.min(start + safeChunk, fileSize) - 1 };
+  }
+
+  const start = parseInt(matches[1], 10);
   let end = matches[2] ? parseInt(matches[2], 10) : start + safeChunk - 1;
 
   if (Number.isNaN(start) || start >= fileSize) return null;

@@ -14,3 +14,13 @@ test("a title with a percent sign can be streamed", async (t) => {
   const res = await server.stream(`${magnet}&dn=${encodeURIComponent("100% Wolf")}`);
   assert.equal(res.status, 206);
 });
+
+test("a suffix range returns the end of the file", async (t) => {
+  const { magnet, content } = await startSeeder(t);
+  const server = await startServer(t);
+  const res = await server.stream(magnet, "bytes=-500");
+  const size = content.length;
+  assert.equal(res.status, 206);
+  assert.equal(res.headers.get("content-range"), `bytes ${size - 500}-${size - 1}/${size}`);
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), content.subarray(-500));
+});
